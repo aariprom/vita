@@ -53,13 +53,27 @@ function getModel() {
     });
 }
 
-export async function handleChat(prompt: string) {
+export function resetSession() {
+    globalChatSession = null;
+    return "Session reset, history cleared.";
+}
+
+export async function handleChat(prompt: string, onProgress?: (event: any) => void) {
+    const startTime = Date.now();
+    const steps: any[] = [];
+
+    const dispatch = (event: any) => {
+        if (onProgress) onProgress(event);
+        // keep internal state just in case, or for final return
+        if (event.type === 'thought' || event.type === 'tool_call' || event.type === 'tool_output') {
+            steps.push(event);
+        }
+    };
+
     try {
         await logConversation('user', prompt);
-
         const model = getModel();
 
-        // Initialize chat session if it doesn't exist
         if (!globalChatSession) {
             globalChatSession = model.startChat();
         }
@@ -70,102 +84,145 @@ If the user asks about system status, check it first.
 If a tool fails, try a different approach.
 IMPORTANT: If you use a tool, output ONLY the JSON object or Array. Do not add extra text.`;
 
-        // Only prepend system instruction if the history is empty (new session)
         let msgToSend = prompt;
         const history = await globalChatSession.getHistory();
         if (history.length === 0) {
             msgToSend = `${systemInstruction}\n\nUser: ${prompt}`;
         }
 
-        // 1. Send User Prompt
-        let result = await globalChatSession.sendMessage(msgToSend);
-        let responseText = result.response.text();
-        await logConversation('model', responseText);
-
-        // 2. Loop for Tool Execution (Max 5 turns)
         let turns = 0;
+        let finalResponseText = "";
+
+        // Initial thought/response generation
+        // We use a loop to handle the turn-based nature of tool interactions
         while (turns < 5) {
-            try {
-                // simple json extraction
-                const cleanText = responseText.trim();
-                const firstBrace = cleanText.indexOf('{');
-                const firstBracket = cleanText.indexOf('[');
-                const lastBrace = cleanText.lastIndexOf('}');
-                const lastBracket = cleanText.lastIndexOf(']');
+            let accumulatedText = "";
 
-                let potentialJson = "";
+            // Use sendMessageStream for real-time token output
+            // Note: For tool calls, the model might output JSON. We need to parse this.
+            // Streaming JSON is tricky, so for V1 of streaming, we might buffer the response 
+            // BUT, to show "Thinking...", we can stream.
 
-                // Determine if it's an object or array
-                if (firstBracket !== -1 && lastBracket !== -1 && (firstBrace === -1 || firstBracket < firstBrace)) {
-                    potentialJson = cleanText.substring(firstBracket, lastBracket + 1);
-                } else if (firstBrace !== -1 && lastBrace !== -1) {
-                    potentialJson = cleanText.substring(firstBrace, lastBrace + 1);
-                } else {
-                    break; // No JSON found
-                }
+            const result = await globalChatSession.sendMessageStream(msgToSend);
 
-                let toolCalls: any[] = [];
-                const parsed = JSON.parse(potentialJson);
-
-                if (Array.isArray(parsed)) {
-                    toolCalls = parsed;
-                } else if (parsed.tool) {
-                    toolCalls = [parsed];
-                }
-
-                if (toolCalls.length > 0) {
-                    console.log(`Executing ${toolCalls.length} tool(s)`);
-                    const toolResults = await Promise.all(toolCalls.map(async (toolCall) => {
-                        console.log(`Executing manual tool: ${toolCall.tool}`);
-                        let output: any = "";
-
-                        try {
-                            if (toolCall.tool === "get_system_stats") {
-                                output = await getSystemStats();
-                            } else if (toolCall.tool === "execute_command") {
-                                output = await executeCommand(toolCall.args?.command || "");
-                            } else if (toolCall.tool === "get_bluetooth_devices") {
-                                output = await getBluetoothDevices();
-                            } else if (toolCall.tool === "take_screenshot") {
-                                output = await takeScreenshot();
-                            } else if (toolCall.tool === "launch_app") {
-                                output = await launchApp(toolCall.args?.appName || "", toolCall.args?.args || "");
-                            } else {
-                                output = { error: `Unknown tool: ${toolCall.tool}` };
-                            }
-                        } catch (err: any) {
-                            output = { error: `Tool execution failed: ${err.message}` };
+            for await (const chunk of result.stream) {
+                try {
+                    const chunkText = chunk.text();
+                    accumulatedText += chunkText;
+                } catch (e) {
+                    // Sometimes chunk.text() fails if there's no text (e.g. safety filter or function call)
+                    // We can check chunk.candidates? 
+                    // For now, just ignore empty chunks to prevent crash
+                    if (chunk.candidates && chunk.candidates[0]?.finishReason) {
+                        console.warn(`Stream chunk finished with reason: ${chunk.candidates[0].finishReason}`);
+                        if (chunk.candidates[0].finishReason !== 'STOP') {
+                            accumulatedText += ` [${chunk.candidates[0].finishReason}]`;
                         }
-
-                        return {
-                            tool: toolCall.tool,
-                            output: output
-                        };
-                    }));
-
-                    // Send result back
-                    const toolResultMsg = `Tool Outputs:\n${JSON.stringify(toolResults, null, 2)}`;
-                    await logConversation('tool_output', toolResultMsg);
-
-                    result = await globalChatSession.sendMessage(toolResultMsg);
-                    responseText = result.response.text();
-                    await logConversation('model', responseText);
-
-                    turns++;
-                } else {
-                    break; // JSON but not a tool call we know
+                    }
                 }
-
-            } catch (e) {
-                // Not JSON or parse error, treat as final text
-                break;
             }
+
+            const responseText = accumulatedText;
+            await logConversation('model', responseText);
+
+            // heuristic: if it contains "tool", it's likely a tool call. 
+            // if it is just text, it is a response.
+
+            // Try Parsing JSON
+            const cleanText = responseText.trim();
+            const firstBrace = cleanText.indexOf('{');
+            const firstBracket = cleanText.indexOf('[');
+            const lastBrace = cleanText.lastIndexOf('}');
+            const lastBracket = cleanText.lastIndexOf(']');
+
+            let potentialJson = "";
+            if (firstBracket !== -1 && lastBracket !== -1 && (firstBrace === -1 || firstBracket < firstBrace)) {
+                potentialJson = cleanText.substring(firstBracket, lastBracket + 1);
+            } else if (firstBrace !== -1 && lastBrace !== -1) {
+                potentialJson = cleanText.substring(firstBrace, lastBrace + 1);
+            }
+
+            let toolCalls: any[] = [];
+            let isTool = false;
+
+            if (potentialJson) {
+                try {
+                    const parsed = JSON.parse(potentialJson);
+                    if (Array.isArray(parsed)) toolCalls = parsed;
+                    else if (parsed.tool) toolCalls = [parsed];
+
+                    if (toolCalls.length > 0) isTool = true;
+                } catch (e) {
+                    // failed to parse, assume text
+                }
+            }
+
+            if (!isTool) {
+                // It's a final response or just a thought
+                dispatch({
+                    type: 'thought',
+                    content: responseText,
+                    timestamp: new Date().toISOString()
+                });
+                finalResponseText = responseText;
+                break; // End of turn loop
+            }
+
+            // Valid Tool Call
+            console.log(`Executing ${toolCalls.length} tool(s)`);
+            dispatch({
+                type: 'tool_call',
+                tools: toolCalls,
+                timestamp: new Date().toISOString()
+            });
+
+            const toolStart = Date.now();
+            const toolResults = await Promise.all(toolCalls.map(async (toolCall) => {
+                let output: any = "";
+                try {
+                    if (toolCall.tool === "get_system_stats") output = await getSystemStats();
+                    else if (toolCall.tool === "execute_command") output = await executeCommand(toolCall.args?.command || "");
+                    else if (toolCall.tool === "get_bluetooth_devices") output = await getBluetoothDevices();
+                    else if (toolCall.tool === "take_screenshot") output = await takeScreenshot();
+                    else if (toolCall.tool === "launch_app") output = await launchApp(toolCall.args?.appName || "", toolCall.args?.args || "");
+                    else output = { error: `Unknown tool: ${toolCall.tool}` };
+                } catch (err: any) {
+                    output = { error: `Tool execution failed: ${err.message}` };
+                }
+                return { tool: toolCall.tool, output: output };
+            }));
+            const toolEnd = Date.now();
+
+            dispatch({
+                type: 'tool_output',
+                outputs: toolResults,
+                durationMs: toolEnd - toolStart,
+                timestamp: new Date().toISOString()
+            });
+
+            const toolResultMsg = `Tool Outputs:\n${JSON.stringify(toolResults, null, 2)}`;
+            await logConversation('tool_output', toolResultMsg);
+
+            // Prepare next message for the model (the tool output)
+            msgToSend = toolResultMsg;
+            turns++;
         }
 
-        return { response: responseText };
+        dispatch({
+            type: 'final_response',
+            content: finalResponseText,
+            stats: { totalDurationMs: Date.now() - startTime }
+        });
+
+        return {
+            response: finalResponseText,
+            steps: steps,
+            stats: { totalDurationMs: Date.now() - startTime }
+        };
 
     } catch (error: any) {
         console.error("GenAI Error:", error);
+        dispatch({ type: 'error', error: error.message });
         return { error: `Failed to communicate with Google GenAI: ${error.message}` };
     }
 }

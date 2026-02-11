@@ -1,11 +1,16 @@
 import { useState, useRef, useEffect } from 'react';
-import { sendPrompt } from './api';
-import { Send, Terminal, Cpu, Activity } from 'lucide-react';
+import { sendPrompt, Step, fetchModels, updateSettings, restartServer, getSettings } from './api';
+import { Send, Terminal, Cpu, Activity, Settings, Power, ChevronDown, Clock } from 'lucide-react';
 import ReactMarkdown from 'react-markdown';
+import { Prism as SyntaxHighlighter } from 'react-syntax-highlighter';
+import { vscDarkPlus } from 'react-syntax-highlighter/dist/esm/styles/prism';
+import { StepList } from './components/StepList';
 
 interface Message {
     role: 'user' | 'assistant' | 'system';
     content: string;
+    steps?: Step[];
+    stats?: { totalDurationMs: number };
 }
 
 function App() {
@@ -14,6 +19,10 @@ function App() {
     ]);
     const [input, setInput] = useState('');
     const [loading, setLoading] = useState(false);
+    const [showSettings, setShowSettings] = useState(false);
+    const [apiKey, setApiKey] = useState('');
+    const [model, setModel] = useState('');
+    const [availableModels, setAvailableModels] = useState<string[]>([]);
     const chatEndRef = useRef<HTMLDivElement>(null);
 
     const scrollToBottom = () => {
@@ -22,23 +31,102 @@ function App() {
 
     useEffect(scrollToBottom, [messages]);
 
+    useEffect(() => {
+        fetchModels().then(setAvailableModels);
+        getSettings().then(settings => {
+            if (settings.apiKey) setApiKey(settings.apiKey);
+            if (settings.model) setModel(settings.model);
+        });
+    }, []);
+
+    const handleRestart = async (type: 'session' | 'process') => {
+        if (confirm(`Are you sure you want to ${type === 'session' ? 'clear chat history' : 'restart the server'}?`)) {
+            await restartServer(type);
+            if (type === 'session') {
+                setMessages([{ role: 'assistant', content: "Memory cleared. Starting fresh session." }]);
+            } else {
+                alert("Server restarting. Please wait a moment.");
+                window.location.reload();
+            }
+        }
+    };
+
+    const handleSaveSettings = async () => {
+        await updateSettings(apiKey, model);
+        setShowSettings(false);
+        setMessages(prev => [...prev, { role: 'system', content: `Settings updated. Model: ${model || 'Unchanged'}` }]);
+    };
+
     const handleSubmit = async (e: React.FormEvent) => {
         e.preventDefault();
         if (!input.trim() || loading) return;
 
         const userMsg = input;
         setInput('');
+
+        // Add User Message
         setMessages(prev => [...prev, { role: 'user', content: userMsg }]);
         setLoading(true);
 
-        const { response, error } = await sendPrompt(userMsg);
+        // Add Placeholder Assistant Message
+        setMessages(prev => [...prev, {
+            role: 'assistant',
+            content: '',
+            steps: [],
+            stats: undefined
+        }]);
+
+        // Streaming Callback
+        await sendPrompt(userMsg, (event) => {
+            setMessages(prev => {
+                const newMessages = [...prev];
+                const lastMsgIndex = newMessages.length - 1;
+                const lastMsg = { ...newMessages[lastMsgIndex] };
+                newMessages[lastMsgIndex] = lastMsg;
+
+                if (lastMsg.role !== 'assistant') return prev; // Should not happen if logic is correct
+
+                if (event.type === 'thought') {
+                    // Update content with thought? No, thought is a step in our Model
+                    // But legacy code put final response in content.
+                    // Let's decide: "Thinking..." is a thought step.
+                    const newStep: Step = {
+                        type: 'thought',
+                        content: event.content,
+                        timestamp: event.timestamp || new Date().toISOString()
+                    };
+                    lastMsg.steps = [...(lastMsg.steps || []), newStep];
+                }
+                else if (event.type === 'tool_call') {
+                    const newStep: Step = {
+                        type: 'tool_call',
+                        tools: event.tools,
+                        timestamp: event.timestamp || new Date().toISOString()
+                    };
+                    lastMsg.steps = [...(lastMsg.steps || []), newStep];
+                }
+                else if (event.type === 'tool_output') {
+                    const newStep: Step = {
+                        type: 'tool_output',
+                        outputs: event.outputs,
+                        durationMs: event.durationMs,
+                        timestamp: event.timestamp || new Date().toISOString()
+                    };
+                    lastMsg.steps = [...(lastMsg.steps || []), newStep];
+                }
+                else if (event.type === 'final_response') {
+                    lastMsg.content = event.content;
+                    lastMsg.stats = event.stats;
+                }
+                else if (event.type === 'error') {
+                    lastMsg.content += `\n\n[Error: ${event.error}]`;
+                }
+
+                return newMessages;
+            });
+        });
 
         setLoading(false);
-        if (error) {
-            setMessages(prev => [...prev, { role: 'system', content: `Error: ${error}` }]);
-        } else if (response) {
-            setMessages(prev => [...prev, { role: 'assistant', content: response }]);
-        }
     };
 
     const today = new Date();
@@ -103,7 +191,15 @@ function App() {
                     </div>
                 </div>
 
-                <div className="mt-auto pt-6 border-t border-white/5">
+                <div className="mt-auto pt-6 border-t border-white/5 space-y-4">
+                    <button
+                        onClick={() => setShowSettings(true)}
+                        className="flex items-center gap-3 text-sm font-medium text-blue-200/70 hover:text-white transition-colors w-full p-2 hover:bg-white/5 rounded-lg"
+                    >
+                        <Settings size={16} />
+                        <span>SYSTEM SETTINGS</span>
+                    </button>
+
                     <div className="flex justify-between text-[10px] text-blue-300/40 font-mono">
                         <span>BUILD: {buildDate}</span>
                         <span>ARCH LINUX</span>
@@ -124,7 +220,38 @@ function App() {
                                 }`}>
                                 {msg.role === 'assistant' ? (
                                     <div className="prose prose-invert prose-sm md:prose-base max-w-none">
-                                        <ReactMarkdown>{msg.content}</ReactMarkdown>
+                                        <StepList steps={msg.steps || []} />
+
+                                        <ReactMarkdown
+                                            components={{
+                                                code({ node, inline, className, children, ...props }: any) {
+                                                    const match = /language-(\w+)/.exec(className || '')
+                                                    return !inline && match ? (
+                                                        <SyntaxHighlighter
+                                                            {...props}
+                                                            style={vscDarkPlus}
+                                                            language={match[1]}
+                                                            PreTag="div"
+                                                        >
+                                                            {String(children).replace(/\n$/, '')}
+                                                        </SyntaxHighlighter>
+                                                    ) : (
+                                                        <code {...props} className={className}>
+                                                            {children}
+                                                        </code>
+                                                    )
+                                                }
+                                            }}
+                                        >
+                                            {msg.content}
+                                        </ReactMarkdown>
+
+                                        {msg.stats && (
+                                            <div className="mt-4 pt-2 border-t border-white/5 text-[10px] text-gray-500 flex items-center gap-2">
+                                                <Clock size={10} />
+                                                <span>Total Time: {(msg.stats.totalDurationMs / 1000).toFixed(2)}s</span>
+                                            </div>
+                                        )}
                                     </div>
                                 ) : (
                                     <div className="whitespace-pre-wrap text-[15px] leading-relaxed tracking-wide font-light">{msg.content}</div>
@@ -166,6 +293,78 @@ function App() {
                     </form>
                 </div>
             </main>
+
+            {/* Settings Modal */}
+            {showSettings && (
+                <div className="absolute inset-0 z-50 flex items-center justify-center bg-black/60 backdrop-blur-sm animate-in fade-in duration-200">
+                    <div className="w-full max-w-md bg-[#0a0a1a] border border-white/10 rounded-2xl shadow-2xl p-6 relative overflow-hidden">
+                        <div className="absolute top-0 left-0 w-full h-1 bg-gradient-to-r from-blue-500 to-cyan-500"></div>
+
+                        <div className="flex justify-between items-center mb-6">
+                            <h2 className="text-xl font-bold text-white tracking-wide flex items-center gap-2">
+                                <Settings size={20} className="text-cyan-400" />
+                                SYSTEM CONFIGURATION
+                            </h2>
+                            <button onClick={() => setShowSettings(false)} className="text-gray-400 hover:text-white">✕</button>
+                        </div>
+
+                        <div className="space-y-5">
+                            <div>
+                                <label className="block text-xs font-semibold text-blue-300/60 uppercase tracking-wider mb-2">Google API Key</label>
+                                <input
+                                    type="password"
+                                    value={apiKey}
+                                    onChange={(e) => setApiKey(e.target.value)}
+                                    placeholder="Update API Key..."
+                                    className="w-full bg-black/40 border border-white/10 rounded-lg p-3 text-sm text-white focus:border-cyan-500/50 outline-none transition-all"
+                                />
+                            </div>
+
+                            <div>
+                                <label className="block text-xs font-semibold text-blue-300/60 uppercase tracking-wider mb-2">LLM Model</label>
+                                <div className="relative">
+                                    <select
+                                        value={model}
+                                        onChange={(e) => setModel(e.target.value)}
+                                        className="w-full bg-black/40 border border-white/10 rounded-lg p-3 text-sm text-white focus:border-cyan-500/50 outline-none appearance-none transition-all"
+                                    >
+                                        <option value="">Select a model...</option>
+                                        {availableModels.map(m => <option key={m} value={m}>{m}</option>)}
+                                    </select>
+                                    <ChevronDown className="absolute right-3 top-3.5 text-gray-500 pointer-events-none" size={16} />
+                                </div>
+                            </div>
+
+                            <div className="pt-4 border-t border-white/5 flex gap-3">
+                                <button
+                                    onClick={handleSaveSettings}
+                                    className="flex-1 bg-gradient-to-r from-blue-600 to-cyan-600 hover:from-blue-500 hover:to-cyan-500 text-white font-medium py-2.5 rounded-lg transition-all shadow-lg shadow-cyan-900/20"
+                                >
+                                    Save Changes
+                                </button>
+                            </div>
+
+                            <div className="pt-4 border-t border-white/5 space-y-3">
+                                <label className="block text-xs font-semibold text-red-400/60 uppercase tracking-wider">Danger Zone</label>
+                                <div className="flex gap-3">
+                                    <button
+                                        onClick={() => handleRestart('session')}
+                                        className="flex-1 border border-white/10 hover:bg-white/5 text-blue-200 text-xs py-2 rounded-lg transition-colors"
+                                    >
+                                        Reset Session
+                                    </button>
+                                    <button
+                                        onClick={() => handleRestart('process')}
+                                        className="flex-1 border border-red-500/20 hover:bg-red-500/10 text-red-300 text-xs py-2 rounded-lg transition-colors flex items-center justify-center gap-2"
+                                    >
+                                        <Power size={14} /> Restart Server
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            )}
         </div>
     );
 }
